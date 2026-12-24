@@ -48,6 +48,7 @@ export function sveltekitOpenApi(options: SvelteKitOpenApiPluginOptions): Plugin
     try {
       await generateDocs(options);
     } catch (error) {
+      if (command === "build") throw error;
       console.error("[sveltekit-openapi-docs] Failed to generate OpenAPI spec:", error);
     }
   }
