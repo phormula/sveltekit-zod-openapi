@@ -97,10 +97,7 @@ function normalizeFieldName(fieldName: string): string {
   return fieldName.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
 }
 
-function getFieldExample(
-  zodSchema: z.ZodTypeAny,
-  fieldName: string
-): unknown | undefined {
+function getFieldExample(zodSchema: z.ZodTypeAny, fieldName: string): unknown | undefined {
   ensureFakerInitialized();
 
   const normalized = normalizeFieldName(fieldName);
@@ -131,14 +128,22 @@ function getFieldExample(
 }
 
 /**
- * Convert a Zod schema to OpenAPI 3.0 schema format.
- * Uses Zod v4's built-in toJSONSchema() and normalizes for OpenAPI 3.0 compatibility.
+ * Convert a Zod schema using its input or output side.
+ * Preserve native JSON Schema for OpenAPI 3.1; normalize for legacy 3.0 consumers.
  */
-export function zodToOpenApiSchema(zodSchema: z.ZodTypeAny): Record<string, unknown> {
+export function zodToOpenApiSchema(
+  zodSchema: z.ZodTypeAny,
+  options: { version?: "3.0.0" | "3.1.0"; io?: "input" | "output"; strict?: boolean } = {}
+): Record<string, unknown> {
   try {
-    const jsonSchema = z.toJSONSchema(zodSchema) as Record<string, unknown>;
-    return normalizeForOpenApi3(jsonSchema);
+    const jsonSchema = z.toJSONSchema(zodSchema, { io: options.io ?? "output" }) as Record<
+      string,
+      unknown
+    >;
+    delete jsonSchema.$schema;
+    return options.version === "3.1.0" ? jsonSchema : normalizeForOpenApi3(jsonSchema);
   } catch (error) {
+    if (options.strict) throw error;
     console.warn("Error converting Zod schema to OpenAPI:", error);
     return { type: "object", additionalProperties: true };
   }
@@ -157,7 +162,10 @@ function normalizeForOpenApi3(schema: Record<string, unknown>): Record<string, u
   const result: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(rest)) {
-    if (key === "const") {
+    if (key === "type" && Array.isArray(value) && value.includes("null") && value.length === 2) {
+      result.type = value.find((type) => type !== "null");
+      result.nullable = true;
+    } else if (key === "const") {
       // OpenAPI 3.0 doesn't support `const`, use enum with a single value
       result.enum = [value];
     } else if (key === "anyOf" && Array.isArray(value)) {

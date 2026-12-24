@@ -499,3 +499,49 @@ The generator uses the `z_` prefix to identify Zod schemas:
 ## License
 
 MIT
+
+### OpenAPI 3.1, request inference and shared defaults
+
+`generateDocs()` also accepts `openapiVersion: "3.1.0"` (the default remains 3.0.0),
+`servers`, `securityRequirements` (including OAuth scopes), `pathParameterSchema`
+and `pathParameterSchemas` (per parameter name). Configure `errorResponseSchema`
+for the API's default error envelope and `defaultErrorResponses` for additional
+per-operation error statuses. Explicit `@responseSchema` declarations take
+precedence over defaults, including for 401/403. Set `generateExamples: false`
+to suppress inferred and synthetic examples while preserving explicit `@example`
+tags, and `strictSchemas: true` to fail when a declared schema cannot be loaded
+or converted.
+
+Request schema inference is scoped to the current handler, including
+`parseJsonBody(event.request, z_createRequest)` and `z_createRequest.parse(...)`.
+Request schemas describe input before Zod transformations; response schemas
+describe output. Explicit 201 responses no longer receive an invented 200.
+
+```ts
+await generateDocs({
+  routesDir: "src/routes/(api)",
+  outputPath: "static/openapi/swagger.json",
+  openapiVersion: "3.1.0",
+  servers: [{ url: "/" }],
+  securitySchemes: {
+    oauth2: {
+      type: "oauth2",
+      flows: {
+        authorizationCode: {
+          authorizationUrl: "/auth/authorize",
+          tokenUrl: "/auth/token",
+          scopes: { read: "Read API resources" },
+          "x-usePkce": "SHA-256"
+        }
+      }
+    }
+  },
+  securityRequirements: [{ oauth2: ["read"] }],
+  pathParameterSchema: z.uuid(),
+  errorResponseSchema: z.object({ code: z.string(), message: z.string() }),
+  defaultErrorResponses: ({ hasRequestBody }) =>
+    hasRequestBody ? { "415": "Unsupported media type", "422": "Invalid input" } : {},
+  generateExamples: false,
+  strictSchemas: true
+});
+```

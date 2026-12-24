@@ -1,5 +1,6 @@
 import type { HttpMethod, ZodSchemaInfo, ResponseSchemaRef } from "./types.js";
 import path from "path";
+import ts from "typescript";
 import { tsImport } from "tsx/esm/api";
 
 export type { ZodSchemaInfo };
@@ -68,59 +69,26 @@ export function extractHandlerCode(
   methodIndex: number,
   httpMethod: HttpMethod
 ): string {
-  const methodRegex = new RegExp(
-    `export\\s+(?:const\\s+|async\\s+function\\s+|function\\s+)${httpMethod}\\b`
-  );
-  const methodMatch = fileContent.slice(methodIndex).match(methodRegex);
-  if (!methodMatch) return "";
-
-  const handlerStart = methodIndex + methodMatch.index! + methodMatch[0].length;
-
-  let braceCount = 0;
-  let inString = false;
-  let stringChar = "";
-  let handlerEnd = handlerStart;
-  let foundStart = false;
-
-  for (let i = handlerStart; i < fileContent.length; i++) {
-    const char = fileContent[i];
-    const prevChar = i > 0 ? fileContent[i - 1] : "";
-
-    if ((char === '"' || char === "'" || char === "`") && prevChar !== "\\") {
-      if (!inString) {
-        inString = true;
-        stringChar = char;
-      } else if (char === stringChar) {
-        inString = false;
-        stringChar = "";
-      }
-      continue;
+  const source = ts.createSourceFile("+server.ts", fileContent, ts.ScriptTarget.Latest, true);
+  for (const statement of source.statements) {
+    if (statement.getStart(source) < methodIndex) continue;
+    if (ts.isFunctionDeclaration(statement) && statement.name?.text === httpMethod) {
+      return statement.body?.getText(source) ?? "";
     }
-
-    if (inString) continue;
-
-    if (!foundStart && (char === "{" || (char === "=" && fileContent[i + 1] === ">"))) {
-      foundStart = true;
-      if (char === "{") {
-        braceCount = 1;
-        continue;
-      }
-    }
-
-    if (!foundStart) continue;
-
-    if (char === "{") {
-      braceCount++;
-    } else if (char === "}") {
-      braceCount--;
-      if (braceCount === 0) {
-        handlerEnd = i + 1;
-        break;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || declaration.name.text !== httpMethod) continue;
+        const initializer = declaration.initializer;
+        if (
+          initializer &&
+          (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))
+        ) {
+          return initializer.body.getText(source);
+        }
       }
     }
   }
-
-  return fileContent.slice(handlerStart, handlerEnd);
+  return "";
 }
 
 /**
@@ -236,7 +204,10 @@ export function generateFallbackExample(responseBody: string, httpMethod: HttpMe
 /**
  * Detect Zod schema usage in handler code and load the actual schemas
  */
-export async function detectZodSchemas(fileContent: string): Promise<ZodSchemaInfo[]> {
+export async function detectZodSchemas(
+  fileContent: string,
+  handlerCode = fileContent
+): Promise<ZodSchemaInfo[]> {
   const zodSchemas: ZodSchemaInfo[] = [];
 
   const importRegex = /import\s+\{([^}]+)\}\s+from\s+["']([^"']+)["']/g;
@@ -251,9 +222,14 @@ export async function detectZodSchemas(fileContent: string): Promise<ZodSchemaIn
       .filter((name) => name.startsWith("z_"));
 
     for (const schemaName of schemaNames) {
-      const searchContent = fileContent;
+      const searchContent = handlerCode;
 
       const usagePatterns = [
+        new RegExp(`\\bparseJsonBody\\s*\\([^,]+,\\s*${schemaName}\\b`, "g"),
+        new RegExp(
+          `\\b${schemaName}\\.(?:safeParse|parse|parseAsync)\\s*\\(\\s*(?:await\\s+)?(?:readJsonBody\\s*\\(|(?:\\w+\\.)?request\\s*\\.\\s*json\\s*\\(|(?:body|payload|requestBody)\\b)`,
+          "g"
+        ),
         new RegExp(`${schemaName}\\.safeParse\\s*\\(`, "g"),
         new RegExp(`${schemaName}\\.parse\\s*\\(`, "g"),
         new RegExp(`${schemaName}\\.parseAsync\\s*\\(`, "g"),
@@ -264,10 +240,11 @@ export async function detectZodSchemas(fileContent: string): Promise<ZodSchemaIn
         const usageMatch = searchContent.match(pattern);
         if (usageMatch) {
           const isResponseSchema =
-            pattern.source.includes("createTypedResponse") ||
-            schemaName.includes("Success") ||
-            schemaName.includes("Error") ||
-            schemaName.includes("Response");
+            !pattern.source.includes("parseJsonBody") &&
+            (pattern.source.includes("createTypedResponse") ||
+              schemaName.includes("Success") ||
+              schemaName.includes("Error") ||
+              schemaName.includes("Response"));
 
           const zodSchemaInfo: ZodSchemaInfo = {
             schemaName,
@@ -300,16 +277,21 @@ export async function detectZodSchemas(fileContent: string): Promise<ZodSchemaIn
  * Extract request schema information from Zod usage
  */
 export function extractZodRequestSchema(zodSchemas: ZodSchemaInfo[]): ZodSchemaInfo | null {
+  const bodySchema = zodSchemas.find(
+    (schema) => schema.type === "request" && schema.usage.startsWith("parseJsonBody")
+  );
+  if (bodySchema) return bodySchema;
   for (const schema of zodSchemas) {
-    if (
-      schema.type === "request" &&
-      (schema.usage.includes("body") || schema.usage.includes("request"))
-    ) {
+    if (schema.type === "request" && /body|payload|request/i.test(schema.usage)) {
       return schema;
     }
   }
   const requestSchemas = zodSchemas.filter((s) => s.type === "request");
-  return requestSchemas.length > 0 ? requestSchemas[0] : null;
+  return (
+    requestSchemas.find((schema) => /request|payload|body/i.test(schema.schemaName)) ??
+    requestSchemas[0] ??
+    null
+  );
 }
 
 /**

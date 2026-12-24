@@ -17,9 +17,10 @@ export type JsDocInfo = {
 };
 
 export type OpenApiSchema = {
-  type: string;
+  type?: string | string[];
+  [keyword: string]: unknown;
   properties?: Record<string, unknown>;
-  additionalProperties?: boolean;
+  additionalProperties?: boolean | OpenApiSchema;
   required?: string[];
   items?: OpenApiSchema;
   format?: string;
@@ -35,7 +36,7 @@ export type OpenApiResponse = {
   content: {
     "application/json": {
       schema: OpenApiSchema;
-      example: unknown;
+      example?: unknown;
     };
   };
 };
@@ -44,9 +45,7 @@ export type OpenApiParameter = {
   name: string;
   in: "path";
   required: true;
-  schema: {
-    type: "string";
-  };
+  schema: OpenApiSchema;
 };
 
 export type OpenApiOperation = {
@@ -61,11 +60,18 @@ export type OpenApiOperation = {
     content: {
       "application/json": {
         schema: OpenApiSchema;
-        example: unknown;
+        example?: unknown;
       };
     };
   };
 };
+
+export type OpenApiOAuthFlow = {
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  refreshUrl?: string;
+  scopes: Record<string, string>;
+} & { [extension: `x-${string}`]: unknown };
 
 export type OpenApiSecurityScheme = {
   type: "apiKey" | "http" | "oauth2" | "openIdConnect";
@@ -74,6 +80,18 @@ export type OpenApiSecurityScheme = {
   scheme?: string;
   bearerFormat?: string;
   description?: string;
+  openIdConnectUrl?: string;
+  flows?: Partial<
+    Record<"implicit" | "password" | "clientCredentials" | "authorizationCode", OpenApiOAuthFlow>
+  >;
+} & { [extension: `x-${string}`]: unknown };
+
+export type OpenApiServer = { url: string; description?: string };
+export type OperationContext = {
+  method: HttpMethod;
+  path?: string;
+  hasRequestBody: boolean;
+  requiresAuth: boolean;
 };
 
 export type OpenApiSpec = {
@@ -84,6 +102,7 @@ export type OpenApiSpec = {
     description?: string;
   };
   paths: Record<string, Record<string, OpenApiOperation>>;
+  servers?: OpenApiServer[];
   components?: {
     securitySchemes?: Record<string, OpenApiSecurityScheme>;
   };
@@ -113,6 +132,22 @@ export type GenerateDocsOptions = {
   version?: string;
   /** API description shown in the OpenAPI spec */
   description?: string;
+  /** OpenAPI version; defaults to 3.0.0 for compatibility. */
+  openapiVersion?: "3.0.0" | "3.1.0";
+  servers?: OpenApiServer[];
+  /** Explicit OR/AND security requirements, including OAuth scopes. */
+  securityRequirements?: Array<Record<string, string[]>>;
+  /** Schema for dynamic path parameters unless overridden by name. */
+  pathParameterSchema?: import("zod").ZodTypeAny;
+  pathParameterSchemas?: Record<string, import("zod").ZodTypeAny>;
+  /** Default error envelope for status codes without an explicit response schema. */
+  errorResponseSchema?: import("zod").ZodTypeAny;
+  /** Additional default error statuses/description, chosen per operation. */
+  defaultErrorResponses?: (context: OperationContext) => Record<string, string>;
+  /** Disable synthetic examples while preserving explicit @example annotations. */
+  generateExamples?: boolean;
+  /** Fail generation if a declared schema cannot be resolved or converted. */
+  strictSchemas?: boolean;
   /** Custom security schemes. Defaults to apiKey + bearerAuth. */
   securitySchemes?: Record<string, OpenApiSecurityScheme>;
   /**

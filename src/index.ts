@@ -17,5 +17,8 @@ export type {
   OpenApiParameter,
   OpenApiResponse,
   OpenApiSchema,
-  OpenApiSecurityScheme
+  OpenApiSecurityScheme,
+  OpenApiOAuthFlow,
+  OpenApiServer,
+  OperationContext
 } from "./types.js";

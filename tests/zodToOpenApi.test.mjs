@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { generateExampleFromZodSchema } from "../dist/zodToOpenApi.js";
+import { generateExampleFromZodSchema, zodToOpenApiSchema } from "../dist/zodToOpenApi.js";
 
 test("generates semantic examples that satisfy their schemas", () => {
   const schema = z.object({
@@ -41,4 +41,16 @@ test("rejects a semantic candidate that violates the field schema", () => {
 test("keeps explicit describe examples as the highest priority", () => {
   const field = z.string().describe("example:MY-EXPLICIT-CODE");
   assert.equal(generateExampleFromZodSchema(field, "code"), "MY-EXPLICIT-CODE");
+});
+
+test("preserves OpenAPI 3.0 compatibility and supports native 3.1 schemas", () => {
+  assert.deepEqual(zodToOpenApiSchema(z.string().nullable()), { type: "string", nullable: true });
+  assert.deepEqual(zodToOpenApiSchema(z.string().nullable(), { version: "3.1.0" }), {
+    type: ["string", "null"]
+  });
+  assert.deepEqual(zodToOpenApiSchema(z.literal(true)), { type: "boolean", enum: [true] });
+  assert.deepEqual(zodToOpenApiSchema(z.literal(true), { version: "3.1.0" }), {
+    type: "boolean",
+    const: true
+  });
 });

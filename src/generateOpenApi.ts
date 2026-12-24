@@ -21,15 +21,14 @@ import { extractNearestJsDoc, interpretJsDoc } from "./jsdocParser.js";
 import { toOpenApiRoutePath, isApiHandler } from "./pathUtils.js";
 import { getDefaultSecuritySchemes } from "./authUtils.js";
 
-/** Module-level options — set by generateDocs() for the current run */
-let _options: GenerateDocsOptions | undefined;
-
 export async function generateOpenApiSpec(
   dir: string,
   options?: GenerateDocsOptions
 ): Promise<OpenApiSpec> {
+  initResolver(process.cwd(), options?.aliases || { $lib: "src/lib" });
   const openApiSpec: OpenApiSpec = {
-    openapi: "3.0.0",
+    openapi: options?.openapiVersion ?? "3.0.0",
+    ...(options?.servers ? { servers: options.servers } : {}),
     info: {
       title: options?.title || "API Documentation",
       version: options?.version || "1.0.0",
@@ -42,25 +41,29 @@ export async function generateOpenApiSpec(
     security: []
   };
 
-  await scanDirectory(dir, openApiSpec.paths);
+  await scanDirectory(dir, openApiSpec.paths, options);
   return openApiSpec;
 }
 
-async function scanDirectory(dir: string, paths: Record<string, Record<string, OpenApiOperation>>) {
+async function scanDirectory(
+  dir: string,
+  paths: Record<string, Record<string, OpenApiOperation>>,
+  options?: GenerateDocsOptions
+) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
 
   for (const entry of entries) {
     const filePath = path.join(dir, entry.name);
 
     if (entry.isDirectory()) {
-      await scanDirectory(filePath, paths);
+      await scanDirectory(filePath, paths, options);
       continue;
     }
 
     if (!isApiHandler(entry.name)) continue;
 
     const routePath = toOpenApiRoutePath(filePath);
-    const methodsObject = await parseFileForHandlers(filePath, routePath);
+    const methodsObject = await parseFileForHandlers(filePath, routePath, options);
     if (Object.keys(methodsObject).length === 0) continue;
 
     paths[routePath] = {
@@ -87,7 +90,8 @@ function mergeResponseSchemas(
 
 async function parseFileForHandlers(
   filePath: string,
-  routePath?: string
+  routePath?: string,
+  options?: GenerateDocsOptions
 ): Promise<Record<string, OpenApiOperation>> {
   const fileContent = fs.readFileSync(filePath, "utf8");
 
@@ -112,8 +116,18 @@ async function parseFileForHandlers(
     const extractedExamples = extractReturnExamples(handlerCode, httpMethod);
 
     // Detect Zod schemas in the handler
-    const zodSchemas = await detectZodSchemas(fileContent);
-    const zodRequestSchema = extractZodRequestSchema(zodSchemas);
+    const zodSchemas = await detectZodSchemas(fileContent, handlerCode);
+    const hasJsonRequestBody = /\b(?:request\s*\.\s*json|parseJsonBody|readJsonBody)\s*\(/.test(
+      handlerCode
+    );
+    // Route parameters may be validated with Zod even on a bodyless POST.
+    const requestCandidate = extractZodRequestSchema(zodSchemas);
+    const zodRequestSchema =
+      hasJsonRequestBody ||
+      info.examples?.request !== undefined ||
+      (requestCandidate && /request|payload|body/i.test(requestCandidate.schemaName))
+        ? requestCandidate
+        : null;
     let zodResponseSchemas = extractZodResponseSchemas(zodSchemas);
 
     // Resolve @responseSchema JSDoc references
@@ -133,10 +147,20 @@ async function parseFileForHandlers(
       );
     }
 
+    if (options?.strictSchemas) {
+      for (const schema of [zodRequestSchema, ...zodResponseSchemas]) {
+        if (schema && !schema.schema)
+          throw new Error(`Could not resolve ${schema.schemaName} for ${httpMethod} ${routePath}`);
+      }
+    }
+
     // Merge JSDoc examples with extracted examples
     const mergedInfo = {
       ...info,
-      examples: { ...extractedExamples, ...info.examples }
+      examples: {
+        ...(options?.generateExamples === false ? {} : extractedExamples),
+        ...info.examples
+      }
     };
 
     const lower = httpMethod.toLowerCase();
@@ -146,8 +170,8 @@ async function parseFileForHandlers(
       routePath,
       zodRequestSchema || undefined,
       zodResponseSchemas,
-      _options,
-      /\brequest\s*\.\s*json\s*\(/.test(handlerCode)
+      options,
+      hasJsonRequestBody
     );
   }
 
@@ -174,17 +198,10 @@ async function parseFileForHandlers(
  * ```
  */
 export async function generateDocs(options: GenerateDocsOptions) {
-  _options = options;
-
-  // Initialise alias/path resolver
-  const projectRoot = process.cwd();
-  const aliases = options.aliases || { $lib: "src/lib" };
-  initResolver(projectRoot, aliases);
-
   const openApiSpec = await generateOpenApiSpec(options.routesDir, options);
 
   const outDir = path.dirname(options.outputPath);
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(options.outputPath, JSON.stringify(openApiSpec, null, 2));
+  fs.writeFileSync(options.outputPath, JSON.stringify(openApiSpec, null, 2) + "\n");
   console.log(`\nOpenAPI specification generated at ${options.outputPath}`);
 }

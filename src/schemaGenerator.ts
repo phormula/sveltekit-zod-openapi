@@ -3,6 +3,8 @@ import type {
   JsDocInfo,
   HttpMethod,
   OpenApiOperation,
+  OpenApiSchema,
+  OpenApiParameter,
   GenerateDocsOptions
 } from "./types.js";
 import { determineAuthRequirement, getSecurityRequirements } from "./authUtils.js";
@@ -95,13 +97,13 @@ export function buildAuthResponses(info: JsDocInfo): Record<string, OpenApiRespo
   return {
     "401": buildResponse(
       "401",
-      "Unauthorized - Invalid or missing authentication",
+      info.responses?.["401"] || "Unauthorized - Invalid or missing authentication",
       info.examples?.["401"] || { error: "Unauthorized" }
     ),
     "403": buildResponse(
       "403",
-      "Forbidden - Invalid API Key",
-      info.examples?.["403"] || { error: "Forbidden: Invalid API Key" }
+      info.responses?.["403"] || "Forbidden",
+      info.examples?.["403"] || { error: "Forbidden" }
     )
   };
 }
@@ -112,10 +114,17 @@ export function buildAuthResponses(info: JsDocInfo): Record<string, OpenApiRespo
 export function buildAdditionalResponses(info: JsDocInfo): Record<string, OpenApiResponse> {
   const responses: Record<string, OpenApiResponse> = {};
 
-  for (const [statusCode, example] of Object.entries(info.examples || {})) {
-    if (statusCode !== "request" && !["200", "400", "500", "401", "403"].includes(statusCode)) {
-      const description = info.responses?.[statusCode] || getStatusDescription(statusCode);
-      responses[statusCode] = buildResponse(statusCode, description, example);
+  const statuses = new Set([
+    ...Object.keys(info.examples || {}),
+    ...Object.keys(info.responses || {})
+  ]);
+  for (const statusCode of statuses) {
+    if (/^\d{3}$/.test(statusCode) && !["200", "400", "500"].includes(statusCode)) {
+      responses[statusCode] = buildResponse(
+        statusCode,
+        info.responses?.[statusCode] || getStatusDescription(statusCode),
+        info.examples?.[statusCode] ?? {}
+      );
     }
   }
 
@@ -135,8 +144,11 @@ export function getStatusDescription(statusCode: string): string {
     "403": "Forbidden",
     "404": "Not Found",
     "409": "Conflict",
+    "415": "Unsupported media type",
     "422": "Unprocessable Entity",
-    "500": "Internal Server Error"
+    "429": "Rate limited",
+    "500": "Internal Server Error",
+    "503": "Service unavailable"
   };
 
   return descriptions[statusCode] || `HTTP ${statusCode}`;
@@ -157,49 +169,85 @@ export function buildOperationFromInfo(
   const supportsBody = httpMethod === "POST" || httpMethod === "PUT" || httpMethod === "PATCH";
   const requestExample = info.examples?.["request"];
   const wantsBody =
-    supportsBody &&
-    (Boolean(zodSchemaInfo) || requestExample !== undefined || hasJsonRequestBody);
-
-  let standardResponses = buildStandardResponses(info);
-
-  if (zodResponseSchemas && zodResponseSchemas.length > 0) {
-    standardResponses = buildResponsesFromZodSchemas(
-      zodResponseSchemas,
-      standardResponses,
-      info.examples,
-      info.responses
-    );
-  }
+    supportsBody && (Boolean(zodSchemaInfo) || requestExample !== undefined || hasJsonRequestBody);
 
   const requiresAuth = determineAuthRequirement(httpMethod, routePath, info, options?.authResolver);
-  const authResponses = requiresAuth ? buildAuthResponses(info) : {};
-  const additionalResponses = buildAdditionalResponses(info);
-
   const allResponses = {
-    ...standardResponses,
-    ...authResponses,
-    ...additionalResponses
+    ...buildStandardResponses(info),
+    ...(requiresAuth ? buildAuthResponses(info) : {}),
+    ...buildAdditionalResponses(info)
   };
+  const defaults =
+    options?.defaultErrorResponses?.({
+      method: httpMethod,
+      path: routePath,
+      hasRequestBody: wantsBody,
+      requiresAuth
+    }) ?? {};
+  for (const [status, description] of Object.entries(defaults)) {
+    if (!/^[45]\d{2}$/.test(status)) continue;
+    if (!allResponses[status] || !info.responses?.[status]) {
+      allResponses[status] = buildResponse(
+        status,
+        info.responses?.[status] || description,
+        info.examples?.[status] ?? {}
+      );
+    }
+  }
+  if (options?.errorResponseSchema) {
+    for (const [status, response] of Object.entries(allResponses)) {
+      if (/^[45]\d{2}$/.test(status)) {
+        allResponses[status] = schemaResponse(
+          options.errorResponseSchema,
+          response.description,
+          info.examples?.[status],
+          options
+        );
+      }
+    }
+  }
+  // Explicit response schemas must override generic auth/error and example-based responses.
+  const schemas = zodResponseSchemas ?? [];
+  const responses = buildResponsesFromZodSchemas(
+    schemas,
+    allResponses,
+    info.examples,
+    info.responses,
+    options
+  );
+  const explicitSuccess =
+    schemas.some((schema) => schema.statusCode?.startsWith("2")) ||
+    Object.keys(info.responses ?? {}).some((status) => /^2\d{2}$/.test(status));
+  const declares200 =
+    schemas.some((schema) => schema.statusCode === "200") || info.responses?.["200"] !== undefined;
+  if (explicitSuccess && !declares200) delete responses["200"];
+  if (options?.generateExamples === false) {
+    for (const [status, response] of Object.entries(responses)) {
+      if (info.examples?.[status] === undefined)
+        delete response.content["application/json"].example;
+    }
+  }
 
   const operation: OpenApiOperation = {
     summary: info.summary || `Handler for ${httpMethod} request`,
     description: info.description,
     ...(info.tags && info.tags.length > 0 ? { tags: info.tags } : {}),
-    responses: allResponses
+    responses
   };
 
-  const pathParameters = extractPathParameters(routePath);
+  const pathParameters = extractPathParameters(routePath, options);
   if (pathParameters.length > 0) {
     operation.parameters = pathParameters;
   }
 
   if (requiresAuth) {
-    operation.security = getSecurityRequirements(options?.securitySchemes);
+    operation.security =
+      options?.securityRequirements ?? getSecurityRequirements(options?.securitySchemes);
   }
 
   if (wantsBody) {
     if (zodSchemaInfo) {
-      operation.requestBody = buildRequestBodyFromZodSchema(zodSchemaInfo);
+      operation.requestBody = buildRequestBodyFromZodSchema(zodSchemaInfo, options, requestExample);
     } else {
       const example = requestExample ?? {};
       operation.requestBody = {
@@ -210,7 +258,9 @@ export function buildOperationFromInfo(
               requestExample === undefined
                 ? { type: "object", additionalProperties: true }
                 : generateSchemaFromExample(example),
-            example
+            ...(options?.generateExamples !== false || requestExample !== undefined
+              ? { example }
+              : {})
           }
         }
       };
@@ -220,15 +270,55 @@ export function buildOperationFromInfo(
   return operation;
 }
 
-function extractPathParameters(routePath?: string) {
+function extractPathParameters(
+  routePath?: string,
+  options?: GenerateDocsOptions
+): OpenApiParameter[] {
   if (!routePath) return [];
+  return [...routePath.matchAll(/\{([^}]+)\}/g)].map(([, name]) => {
+    const schema = options?.pathParameterSchemas?.[name] ?? options?.pathParameterSchema;
+    return {
+      name,
+      in: "path",
+      required: true,
+      schema: schema ? convertSchema(schema, options, "input") : { type: "string" }
+    };
+  });
+}
 
-  return [...routePath.matchAll(/\{([^}]+)\}/g)].map(([, name]) => ({
-    name,
-    in: "path" as const,
-    required: true as const,
-    schema: { type: "string" as const }
-  }));
+function convertSchema(
+  schema: NonNullable<ZodSchemaInfo["schema"]>,
+  options?: GenerateDocsOptions,
+  io: "input" | "output" = "output"
+): OpenApiSchema {
+  return zodToOpenApiSchema(schema, {
+    version: options?.openapiVersion,
+    io,
+    strict: options?.strictSchemas
+  });
+}
+
+function schemaResponse(
+  schema: NonNullable<ZodSchemaInfo["schema"]>,
+  description: string,
+  explicitExample?: unknown,
+  options?: GenerateDocsOptions
+): OpenApiResponse {
+  const example =
+    explicitExample !== undefined
+      ? explicitExample
+      : options?.generateExamples === false
+        ? undefined
+        : generateExampleFromZodSchema(schema);
+  return {
+    description,
+    content: {
+      "application/json": {
+        schema: convertSchema(schema, options),
+        ...(example !== undefined ? { example } : {})
+      }
+    }
+  };
 }
 
 /**
@@ -241,162 +331,68 @@ function buildResponsesFromZodSchemas(
   zodResponseSchemas: ZodSchemaInfo[],
   defaultResponses: Record<string, OpenApiResponse>,
   jsdocExamples?: Record<string, unknown>,
-  jsdocResponses?: Record<string, string>
+  jsdocResponses?: Record<string, string>,
+  options?: GenerateDocsOptions
 ): Record<string, OpenApiResponse> {
   const enhancedResponses = { ...defaultResponses };
-
-  for (const schema of zodResponseSchemas) {
-    const { schemaName } = schema;
-
-    let statusCode = "200";
-    let example: unknown;
-    let description = "Default description";
-
-    if (schema.schema) {
-      const openApiSchema = zodToOpenApiSchema(schema.schema);
-      example = generateExampleFromZodSchema(schema.schema);
-
-      if (schema.statusCode) {
-        statusCode = schema.statusCode;
-        description = jsdocResponses?.[statusCode] || getStatusDescription(statusCode);
-        if (!jsdocResponses?.[statusCode]) {
-          if (schemaName.includes("Error")) {
-            description = schemaName.includes("NotFound")
-              ? "Not found"
-              : schemaName.includes("Validation")
-                ? "Validation error"
-                : "Error response";
-          } else if (schemaName.includes("Success")) {
-            description = "Successful response";
-          }
-        }
-      } else if (schemaName.includes("Error")) {
-        if (schemaName.includes("NotFound")) {
-          statusCode = "404";
-          description = "Not found";
-        } else if (schemaName.includes("Validation")) {
-          statusCode = "400";
-          description = "Validation error";
-        } else {
-          statusCode = "400";
-          description = "Error response";
-        }
-      } else if (schemaName.includes("Success")) {
-        statusCode = "200";
-        description = "Successful response";
-      }
-
-      // Apply @example JSDoc override if available
-      if (jsdocExamples && jsdocExamples[statusCode] !== undefined) {
-        example = jsdocExamples[statusCode];
-      }
-
-      enhancedResponses[statusCode] = {
+  for (const ref of zodResponseSchemas) {
+    const status =
+      ref.statusCode ??
+      (ref.schemaName.includes("NotFound")
+        ? "404"
+        : ref.schemaName.includes("Error")
+          ? "400"
+          : "200");
+    const description = jsdocResponses?.[status] || getStatusDescription(status);
+    if (ref.schema) {
+      enhancedResponses[status] = schemaResponse(
+        ref.schema,
         description,
-        content: {
-          "application/json": {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            schema: openApiSchema as any,
-            example
-          }
-        }
-      };
-      continue;
-    }
-
-    // Fallback: Schema wasn't loaded
-    console.warn(`Zod schema ${schemaName} was not loaded. Using generic example.`);
-
-    if (schema.statusCode) {
-      statusCode = schema.statusCode;
-      description = jsdocResponses?.[statusCode] || getStatusDescription(statusCode);
-      if (statusCode.startsWith("2")) {
-        example = { success: true, message: "Operation completed successfully" };
-      } else if (statusCode.startsWith("4")) {
-        example = { success: false, message: "An error occurred" };
-      } else {
-        example = { data: "example_value" };
-      }
-    } else if (schemaName.includes("Error")) {
-      if (schemaName.includes("NotFound")) {
-        statusCode = "404";
-        description = "Not found";
-      } else if (schemaName.includes("Validation")) {
-        statusCode = "400";
-        description = "Validation error";
-      } else {
-        statusCode = "400";
-        description = "Error response";
-      }
-      example = { success: false, message: "An error occurred" };
-    } else if (schemaName.includes("Success")) {
-      statusCode = "200";
-      description = "Successful response";
-      example = { success: true, message: "Operation completed successfully" };
+        jsdocExamples?.[status],
+        options
+      );
     } else {
-      statusCode = "200";
-      description = "Response";
-      example = { data: "example_value" };
+      if (options?.strictSchemas) throw new Error(`Zod schema ${ref.schemaName} was not loaded`);
+      console.warn(`Zod schema ${ref.schemaName} was not loaded. Using generic example.`);
+      enhancedResponses[status] = buildResponse(status, description, jsdocExamples?.[status] ?? {});
     }
-
-    if (jsdocExamples && jsdocExamples[statusCode] !== undefined) {
-      example = jsdocExamples[statusCode];
-    }
-
-    enhancedResponses[statusCode] = buildResponse(statusCode, description, example);
   }
-
   return enhancedResponses;
 }
 
-/**
- * Build request body schema from Zod schema information using actual Zod schema
- */
-function buildRequestBodyFromZodSchema(zodSchemaInfo: ZodSchemaInfo) {
-  try {
-    if (zodSchemaInfo.schema) {
-      const schema = zodToOpenApiSchema(zodSchemaInfo.schema);
-      const example = generateExampleFromZodSchema(zodSchemaInfo.schema);
-
-      return {
-        required: true,
-        content: {
-          "application/json": {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            schema: schema as any,
-            example
-          }
-        }
-      };
-    }
-
-    console.warn(`Zod schema ${zodSchemaInfo.schemaName} was not loaded. Using generic example.`);
-
+/** Request schemas describe values accepted before transformations. */
+function buildRequestBodyFromZodSchema(
+  zodSchemaInfo: ZodSchemaInfo,
+  options?: GenerateDocsOptions,
+  explicitExample?: unknown
+) {
+  if (zodSchemaInfo.schema) {
+    const example =
+      explicitExample !== undefined
+        ? explicitExample
+        : options?.generateExamples === false
+          ? undefined
+          : generateExampleFromZodSchema(zodSchemaInfo.schema);
     return {
       required: true,
       content: {
         "application/json": {
-          schema: {
-            type: "object",
-            properties: {
-              data: { type: "string", description: "Request data" }
-            },
-            additionalProperties: true
-          },
-          example: { data: "example_value" }
-        }
-      }
-    };
-  } catch (error) {
-    console.warn("Error building request body from Zod schema:", error);
-    return {
-      required: true,
-      content: {
-        "application/json": {
-          schema: { type: "object", additionalProperties: true },
-          example: { data: "example_value" }
+          schema: convertSchema(zodSchemaInfo.schema, options, "input"),
+          ...(example !== undefined ? { example } : {})
         }
       }
     };
   }
+  if (options?.strictSchemas)
+    throw new Error(`Zod schema ${zodSchemaInfo.schemaName} was not loaded`);
+  console.warn(`Zod schema ${zodSchemaInfo.schemaName} was not loaded. Using generic schema.`);
+  return {
+    required: true,
+    content: {
+      "application/json": {
+        schema: { type: "object", additionalProperties: true },
+        ...(options?.generateExamples !== false ? { example: explicitExample ?? {} } : {})
+      }
+    }
+  };
 }
